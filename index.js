@@ -26,7 +26,9 @@ import {
   buildRowLines,
   describeRow,
   insertRow,
+  liftToInsert,
   parsePatch,
+  promoteOverride,
   removeRow,
   rowIds,
   serializePatch,
@@ -263,6 +265,8 @@ function readAllServers(ctx, patchPath) {
   const placed = new Set()
 
   for (const row of patchRows) {
+    // A duplicated id would otherwise render the same server twice.
+    if (placed.has(row.id)) continue
     const live = mountedById.get(row.id)
     if (live) {
       placed.add(row.id)
@@ -700,12 +704,8 @@ export function apply(ctx) {
             sendJson(response, 400, { ok: false, error: 'patch carries no editable field' })
             return
           }
-          const entry = (hostCtx.configEditor.entries() || []).find((row) => row && row.id === id)
-          if (!entry) {
-            sendJson(response, 404, { ok: false, error: `no active entry with id ${id}` })
-            return
-          }
-          await hostCtx.configEditor.edit(entry, (current) => {
+          const patchPath = hostCtx.configEditor.documentPath || ''
+          const change = (current) => {
             const next = { ...asObject(current) }
             for (const key of Object.keys(clean)) {
               if (key === 'headers') continue
@@ -723,8 +723,79 @@ export function apply(ctx) {
               next.headers = merged
             }
             return next
-          })
-          sendJson(response, 200, { ok: true, id, applied: Object.keys(clean), live: true })
+          }
+
+          // The document is watched: HMR can reload the composition between the
+          // entry lookup and the edit, which makes the entry object stale and
+          // raises "Configuration entry changed during reload". Re-resolve and
+          // retry rather than surfacing that race to the user.
+          let applied = false
+          let lastError = null
+          for (let attempt = 0; attempt < 4 && !applied; attempt += 1) {
+            if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250))
+            const entry = (hostCtx.configEditor.entries() || []).find((row) => row && row.id === id)
+            if (!entry) {
+              // The row can exist in the document but not be loaded yet; saying
+              // "no active entry" for that case only confuses the user.
+              let inDocument = false
+              try {
+                inDocument = rowIds(readDocument(patchPath).blocks).includes(patchIdOf(id))
+              } catch {
+                inDocument = false
+              }
+              if (inDocument) {
+                sendJson(response, 409, {
+                  ok: false,
+                  error: `${id} 已在 patch 里但尚未挂载，重启 DSH 后即可编辑`,
+                })
+                return
+              }
+              sendJson(response, 404, { ok: false, error: `no active entry with id ${id}` })
+              return
+            }
+            try {
+              await hostCtx.configEditor.edit(entry, change)
+              applied = true
+            } catch (error) {
+              lastError = error
+              const message = String((error && error.message) || error)
+              if (!/changed during reload|reload/i.test(message)) throw error
+            }
+          }
+          if (!applied) {
+            const message = String((lastError && lastError.message) || lastError)
+            sendJson(response, 500, { ok: false, error: `配置条目在重载中反复变化，请重试：${message}` })
+            return
+          }
+
+          // `configEditor.edit` records the change as a bare `- id:` override row,
+          // and a bare row only *overrides* an existing row — it never defines one.
+          // Fold that override back into the row's `insert` group (or lift it into
+          // one) so the document keeps exactly one definition that the Loader mounts.
+          let cleaned = false
+          if (patchPath) {
+            try {
+              const document = readDocument(patchPath)
+              if (document.lossless) {
+                const target = patchIdOf(id)
+                let next = document.blocks
+                const promo = promoteOverride(next, target)
+                if (promo.promoted) {
+                  next = promo.blocks
+                } else if (promo.orphan) {
+                  const lifted = liftToInsert(next, target)
+                  if (lifted.lifted) next = lifted.blocks
+                }
+                if (next !== document.blocks) {
+                  writeDocument(patchPath, next)
+                  cleaned = true
+                }
+              }
+            } catch {
+              /* a failed cleanup must not hide a successful save */
+            }
+          }
+          sendJson(response, 200, { ok: true, id, applied: Object.keys(clean), live: true, cleaned })
         } catch (error) {
           sendJson(response, 500, { ok: false, error: String((error && error.message) || error) })
         }

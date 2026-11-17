@@ -218,6 +218,113 @@ export function appendRow(blocks, lines) {
   return next
 }
 
+/** Remove the first row with `id` only; `removeRow` deletes every match. */
+export function removeFirstRow(blocks, id) {
+  const kept = []
+  let removed = false
+  for (const block of blocks) {
+    if (block.kind === 'text' || removed) {
+      kept.push(block)
+      continue
+    }
+    if (block.kind === 'entry') {
+      if (block.rows[0].id === id) {
+        removed = true
+        continue
+      }
+      kept.push(block)
+      continue
+    }
+    const at = block.rows.findIndex((row) => row.id === id)
+    if (at === -1) {
+      kept.push(block)
+      continue
+    }
+    removed = true
+    const rows = block.rows.filter((_, index) => index !== at)
+    if (rows.length > 0) kept.push({ ...block, rows })
+  }
+  return { blocks: kept, removed }
+}
+
+/**
+ * Keep only the last row for `id`. `configEditor.edit` appends an overriding row
+ * instead of rewriting the original, and the Loader then mounts both fibers — so
+ * an edited row shows up twice. The appended row is the newest, hence "last wins".
+ */
+export function dedupeRow(blocks, id) {
+  let out = blocks
+  for (;;) {
+    const count = rowIds(out).filter((value) => value === id).length
+    if (count <= 1) return out
+    const step = removeFirstRow(out, id)
+    if (!step.removed) return out
+    out = step.blocks
+  }
+}
+
+/** Wrap a bare top-level row into its own `insert` group; new rows must be inserts. */
+export function liftToInsert(blocks, id) {
+  const out = []
+  let lifted = false
+  for (const block of blocks) {
+    if (block.kind === 'entry' && !lifted && block.rows[0].id === id) {
+      const lines = block.rows[0].lines.map((line) => (line.length > 0 ? `    ${line}` : line))
+      out.push({ kind: 'insert', before: [''], header: '- insert:', rows: [{ id, lines, after: [] }] })
+      lifted = true
+      continue
+    }
+    out.push(block)
+  }
+  return { blocks: out, lifted }
+}
+
+/**
+ * `configEditor.edit` records a change as a bare `- id:` override row. The Loader
+ * treats a bare row as an override **of an existing row**, so when the definition
+ * lives in an `insert` group the override duplicates it — and when it does not
+ * (because an earlier cleanup ate the group) the override matches no row and is
+ * silently skipped, so the server stops mounting. Move the override's config into
+ * the group row and drop the override, leaving exactly one definition.
+ */
+export function promoteOverride(blocks, id) {
+  let override = null
+  let overrideAt = -1
+  let targetAt = -1
+  let targetRow = -1
+
+  blocks.forEach((block, index) => {
+    if (block.kind === 'text') return
+    if (block.kind === 'entry') {
+      if (block.rows[0].id === id) {
+        override = block.rows[0]
+        overrideAt = index
+      }
+      return
+    }
+    const row = block.rows.findIndex((item) => item.id === id)
+    if (row !== -1) {
+      targetAt = index
+      targetRow = row
+    }
+  })
+
+  if (!override || targetAt === -1) return { blocks, promoted: false, orphan: Boolean(override) }
+
+  const lines = override.lines.map((line) => (line.length > 0 ? `    ${line}` : line))
+  const out = []
+  blocks.forEach((block, index) => {
+    if (index === overrideAt) return
+    if (index === targetAt) {
+      const rows = block.rows.map((item, at) => (at === targetRow ? { ...item, lines } : item))
+      out.push({ ...block, rows })
+      return
+    }
+    out.push(block)
+  })
+  return { blocks: out, promoted: true, orphan: false }
+}
+
 export function rowIds(blocks) {
   const ids = []
   for (const block of blocks) {
