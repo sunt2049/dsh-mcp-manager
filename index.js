@@ -308,15 +308,19 @@ function readAllServers(ctx, patchPath) {
 
 /** `mcp__<server>__<tool>` grouped by server, with descriptions only. */
 function readToolGroups(ctx) {
-  let schemas = []
+  let definitions = []
   try {
-    schemas = ctx.tools.schemas() || []
+    // DSH 0.3.0 removed ctx.tools.schemas(). getAll() lists the entries of the
+    // root registry the unscoped context selects — the native root, i.e. every
+    // visible tool, MCP tools included. Each entry is a ToolDefinition carrying
+    // name / description / parameters.
+    definitions = ctx.tools.getAll() || []
   } catch {
     return new Map()
   }
 
   const groups = new Map()
-  for (const schema of schemas) {
+  for (const schema of definitions) {
     const name = text(schema && schema.name)
     if (!name.startsWith('mcp__')) continue
     const body = name.slice('mcp__'.length)
@@ -628,7 +632,7 @@ export function apply(ctx) {
           }
           let schemas = []
           try {
-            schemas = hostCtx.tools.schemas() || []
+            schemas = hostCtx.tools.getAll() || []
           } catch {
             schemas = []
           }
